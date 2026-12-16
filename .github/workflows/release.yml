@@ -1,0 +1,62 @@
+name: Build & release APK
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Version
+        id: ver
+        run: |
+          CODE=$((100 + ${{ github.run_number }}))
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "name=1.0.$CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Restore signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.STRUNA_KEYSTORE_B64 }}
+        run: echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+
+      - name: Test & build signed APK
+        env:
+          VERSION_CODE: ${{ steps.ver.outputs.code }}
+          STRUNA_KEYSTORE_PATH: ${{ runner.temp }}/release.jks
+          STRUNA_KEYSTORE_PASSWORD: ${{ secrets.STRUNA_KEYSTORE_PASSWORD }}
+          STRUNA_KEY_ALIAS: ${{ secrets.STRUNA_KEY_ALIAS }}
+          STRUNA_KEY_PASSWORD: ${{ secrets.STRUNA_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon testReleaseUnitTest assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk "struna-${{ steps.ver.outputs.name }}.apk"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ steps.ver.outputs.name }}" "struna-${{ steps.ver.outputs.name }}.apk" \
+            --title "Струна ${{ steps.ver.outputs.name }}" \
+            --notes "$(git log -1 --pretty=%B)" \
+            --latest
