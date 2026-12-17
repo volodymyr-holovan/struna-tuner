@@ -41,6 +41,35 @@ class DspAndChordsTest {
         }
     }
 
+    /** Like a phone mic: weak fundamental, strong 2nd/3rd harmonics, very quiet, with noise. */
+    private fun phoneTone(f: Double, n: Int, gain: Double, noise: Double, seed: Long = 3): FloatArray {
+        val rnd = Random(seed)
+        val amps = doubleArrayOf(0.08, 1.0, 0.7, 0.45, 0.3, 0.2, 0.12)
+        return FloatArray(n) { i ->
+            val t = i.toDouble() / sr
+            var v = 0.0
+            for (h in amps.indices) v += sin(2 * PI * f * (h + 1) * t + h * 0.7) * amps[h]
+            (v * gain + rnd.nextGaussian() * noise).toFloat()
+        }
+    }
+
+    @Test fun quietStringsWithWeakFundamentalAreRead() {
+        val det = PitchDetector(sr, 4096)
+        val low = PitchDetector(sr, 8192)
+        val strings = Instruments.GUITAR6.defaultTuning.notes + Instruments.BASS4.defaultTuning.notes
+        for (m in strings) {
+            val f = Notes.freq(m) * 0.995 // -8.7 cents
+            val d = if (f < 110) low else d4(det)
+            val r = d.detect(phoneTone(f, 8192, gain = 0.002, noise = 0.0006))
+            assertTrue("MIDI $m: nothing detected", r != null)
+            val cents = Notes.cents(r!!.freq, m)
+            assertTrue("MIDI $m: got ${r.freq} Hz (${"%.1f".format(cents)} c), clarity ${r.clarity}", abs(cents + 8.7) < 4.0)
+            assertTrue("MIDI $m: clarity ${r.clarity}", r.clarity > 0.62)
+        }
+    }
+
+    private fun d4(d: PitchDetector) = d
+
     @Test fun cMajorOpenShapeComesFirstOnStandardGuitar() {
         val vs = ChordVoicer.voicings(Instruments.GUITAR6.defaultTuning.notes, 0, Chords.QUALITIES[0])
         assertTrue(vs.isNotEmpty())

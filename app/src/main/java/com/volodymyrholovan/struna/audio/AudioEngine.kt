@@ -30,15 +30,15 @@ class AudioEngine(private val onFrame: (FloatArray) -> Unit) {
         if (running) return true
         val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT)
         if (minBuf <= 0) return false
-        val rec = try {
-            // UNPROCESSED avoids noise suppression that mangles pitch; fall back to MIC.
-            val src = MediaRecorder.AudioSource.UNPROCESSED
-            AudioRecord(src, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT, max(minBuf, HOP * 8))
-                .takeIf { it.state == AudioRecord.STATE_INITIALIZED }
-                ?: AudioRecord(MediaRecorder.AudioSource.MIC, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT, max(minBuf, HOP * 8))
-        } catch (e: Exception) {
-            return false
-        }
+        // VOICE_RECOGNITION: no noise suppression and no aggressive AGC on most phones, with
+        // normal microphone gain (UNPROCESSED is often very quiet). Fall back to MIC.
+        val bufBytes = max(minBuf, HOP * 8 * 4)
+        val rec = listOf(MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC).firstNotNullOfOrNull { src ->
+            try {
+                AudioRecord(src, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT, bufBytes)
+                    .let { r -> if (r.state == AudioRecord.STATE_INITIALIZED) r else { r.release(); null } }
+            } catch (e: Exception) { null }
+        } ?: return false
         if (rec.state != AudioRecord.STATE_INITIALIZED) { rec.release(); return false }
         running = true
         thread = Thread({

@@ -85,6 +85,7 @@ class ChordLibraryScreen(private val ctx: Context, private val prefs: Prefs) : S
         val q = Chords.QUALITIES[qIdx]
         val (inst, tuning) = chordSetup()
         title.text = "${Chords.name(root, q)}  ·  ${q.title}"
+        title.alpha = 0.3f; title.animate().alpha(1f).setDuration(220).start()
         val tones = q.intervals.joinToString(" – ") { Notes.pcName(root + it) }
         subtitle.text = "Ноти: $tones   ·   ${if (inst.id == Instruments.GUITAR12.id) "12-стр. (як 6-стр.)" else inst.name}: ${tuning.joinToString(" ") { Notes.name(it) }}\nТоркнись схеми, щоб почути акорд"
         grid.removeAllViews()
@@ -122,7 +123,11 @@ class ChordLibraryScreen(private val ctx: Context, private val prefs: Prefs) : S
                         width = cellW.coerceAtLeast(view.dpi(140))
                         setMargins(view.dpi(4), view.dpi(4), view.dpi(4), view.dpi(4))
                     }
+                    card.alpha = 0f
+                    card.translationY = view.dpi(16).toFloat()
                     grid.addView(card, glp)
+                    card.animate().alpha(1f).translationY(0f).setStartDelay(35L * i).setDuration(260)
+                        .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
                 }
             }
         }

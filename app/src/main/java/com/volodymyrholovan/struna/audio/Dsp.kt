@@ -73,12 +73,55 @@ class PitchDetector(private val sampleRate: Int, private val size: Int = 4096) {
     var maxFreq = 1400.0
     var threshold = 0.15
 
-    fun detect(x: FloatArray): Result? {
-        require(x.size >= size)
+    private val buf = FloatArray(size)
+
+    /**
+     * @param input at least [size] samples; the last [size] are analysed.
+     * Works on quiet input: the frame is high-passed and normalised before analysis.
+     */
+    fun detect(input: FloatArray): Result? {
+        require(input.size >= size)
+        val off = input.size - size
+        // DC removal + gentle high-pass (~20 Hz) to drop rumble and handling noise.
+        var mean = 0.0
+        for (i in 0 until size) mean += input[off + i]
+        mean /= size
+        val hp = (1.0 - 2 * Math.PI * 20.0 / sampleRate).toFloat()
+        var prevIn = 0f; var prevOut = 0f
         var sum = 0.0
-        for (i in 0 until size) sum += x[i] * x[i].toDouble()
+        var peak = 0f
+        for (i in 0 until size) {
+            val v = (input[off + i] - mean).toFloat()
+            val y = v - prevIn + hp * prevOut
+            prevIn = v; prevOut = y
+            buf[i] = y
+            sum += y * y.toDouble()
+            if (kotlin.math.abs(y) > peak) peak = kotlin.math.abs(y)
+        }
         val rms = sqrt(sum / size)
-        if (rms < 1e-4) return null
+        if (peak < 1e-6f) return null
+        // Low-pass (2nd-order Butterworth): broadband hiss is cut away, the string's
+        // fundamental and first harmonics stay. Hugely improves quiet / noisy readings.
+        val fc = (maxFreq * 2.5).coerceIn(400.0, 5000.0)
+        val w0 = 2 * Math.PI * fc / sampleRate
+        val alpha = sin(w0) / (2 * 0.7071)
+        val cw = cos(w0)
+        val a0 = 1 + alpha
+        val b0 = ((1 - cw) / 2 / a0).toFloat(); val b1 = ((1 - cw) / a0).toFloat(); val b2 = b0
+        val a1 = (-2 * cw / a0).toFloat(); val a2 = ((1 - alpha) / a0).toFloat()
+        var x1 = 0f; var x2 = 0f; var y1 = 0f; var y2 = 0f
+        peak = 0f
+        for (i in 0 until size) {
+            val xi = buf[i]
+            val yi = b0 * xi + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            x2 = x1; x1 = xi; y2 = y1; y1 = yi
+            buf[i] = yi
+            if (kotlin.math.abs(yi) > peak) peak = kotlin.math.abs(yi)
+        }
+        if (peak < 1e-9f) return null
+        val norm = 1f / peak
+        for (i in 0 until size) buf[i] *= norm
+        val x = buf
 
         // r(tau) = sum_{j<w} x[j] * x[j+tau]  via FFT cross-correlation.
         for (i in 0 until size * 2) { re[i] = 0.0; im[i] = 0.0; re2[i] = 0.0; im2[i] = 0.0 }
@@ -122,18 +165,32 @@ class PitchDetector(private val sampleRate: Int, private val size: Int = 4096) {
             t++
         }
         if (tau < 0) {
-            // Fall back to the global minimum if it is reasonably clear.
+            // Fall back to the global minimum if it is reasonably clear (quiet/noisy input).
             var best = tauMin
             for (k in tauMin until tauMax) if (cmnd[k] < cmnd[best]) best = k
-            if (cmnd[best] > 0.35) return null
+            if (cmnd[best] > 0.45) return null
             tau = best
         }
-        // Parabolic interpolation.
-        val a = cmnd[tau - 1]; val b = cmnd[tau]; val c = cmnd[tau + 1]
+        // Octave check: phone microphones barely pick up the fundamental of low strings, so the
+        // half-period can look periodic too. If the dip at twice the lag is clearly deeper,
+        // the real period is the longer one.
+        run {
+            val t2 = tau * 2
+            if (t2 + 2 < tauMax) {
+                var m = t2
+                for (k in (t2 - 3).coerceAtLeast(tauMin)..(t2 + 3)) if (cmnd[k] < cmnd[m]) m = k
+                if (cmnd[m] < cmnd[tau] * 0.55 && cmnd[tau] > 0.04) tau = m
+            }
+        }
+        // Settle on the exact local minimum of the raw difference function, then refine with
+        // parabolic interpolation on it (less biased than interpolating the normalised curve).
+        while (tau + 1 < w - 1 && d[tau + 1] < d[tau]) tau++
+        while (tau - 1 > 1 && d[tau - 1] < d[tau]) tau--
+        val a = d[tau - 1]; val b = d[tau]; val c = d[tau + 1]
         val denom = a - 2 * b + c
-        val shift = if (denom != 0.0) 0.5 * (a - c) / denom else 0.0
+        val shift = if (denom > 0.0) 0.5 * (a - c) / denom else 0.0
         val period = tau + shift.coerceIn(-1.0, 1.0)
-        return Result(sampleRate / period, 1.0 - b, rms)
+        return Result(sampleRate / period, (1.0 - cmnd[tau]).coerceIn(0.0, 1.0), rms)
     }
 }
 
@@ -156,7 +213,7 @@ class ChromaExtractor(private val sampleRate: Int, private val size: Int = 8192)
     fun extract(x: FloatArray): DoubleArray? {
         var sum = 0.0
         for (i in 0 until size) sum += x[i] * x[i].toDouble()
-        if (sqrt(sum / size) < 0.003) return null
+        if (sqrt(sum / size) < 0.0004) return null
         for (i in 0 until size) { re[i] = x[i] * window[i]; im[i] = 0.0 }
         fft.transform(re, im)
         for (i in 0 until size / 2) mag[i] = sqrt(re[i] * re[i] + im[i] * im[i])

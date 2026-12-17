@@ -17,6 +17,7 @@ import com.volodymyrholovan.struna.ui.ChordDetectScreen
 import com.volodymyrholovan.struna.ui.ChordLibraryScreen
 import com.volodymyrholovan.struna.ui.MetronomeScreen
 import com.volodymyrholovan.struna.ui.MicHub
+import com.volodymyrholovan.struna.ui.NavIcon
 import com.volodymyrholovan.struna.ui.Screen
 import com.volodymyrholovan.struna.ui.SettingsScreen
 import com.volodymyrholovan.struna.ui.Theme
@@ -30,7 +31,8 @@ class MainActivity : Activity() {
     private lateinit var mic: MicHub
     private lateinit var screens: List<Screen>
     private lateinit var library: ChordLibraryScreen
-    private val tabs = ArrayList<TextView>()
+    private class Tab(val pill: View, val pillBg: View, val icon: NavIcon, val label: TextView)
+    private val tabs = ArrayList<Tab>()
     private val container by lazy { FrameLayout(this) }
     private var current = 0
     private val micStatus by lazy {
@@ -76,19 +78,40 @@ class MainActivity : Activity() {
         val nav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Theme.SURFACE)
-            setPadding(0, dpi(4), 0, dpi(4))
+            setPadding(0, dpi(6), 0, dpi(6))
         }
-        val items = listOf("🎯" to "Тюнер", "👂" to "Акорди", "📖" to "Аплікатури", "⏱" to "Метроном", "⚙" to "Ще")
-        items.forEachIndexed { i, (icon, name) ->
-            val t = TextView(this).apply {
-                text = "$icon\n$name"
-                gravity = Gravity.CENTER
-                textSize = 11f
-                setPadding(0, dpi(6), 0, dpi(6))
+        val items = listOf(
+            NavIcon.Kind.TUNER to "Тюнер", NavIcon.Kind.LISTEN to "Акорди", NavIcon.Kind.CHORDS to "Аплікатури",
+            NavIcon.Kind.METRONOME to "Метроном", NavIcon.Kind.SETTINGS to "Ще",
+        )
+        items.forEachIndexed { i, (kind, name) ->
+            val cell = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(0, dpi(2), 0, dpi(2))
+                isClickable = true
                 setOnClickListener { select(i) }
             }
-            tabs.add(t)
-            nav.addView(t, LinearLayout.LayoutParams(0, -2, 1f))
+            // Pill behind the icon marks the active tab.
+            val pill = android.widget.FrameLayout(this)
+            val pillBg = View(this).apply {
+                background = com.volodymyrholovan.struna.ui.roundRect(0x332ED47A, dpi(18).toFloat())
+                alpha = 0f
+            }
+            pill.addView(pillBg, android.widget.FrameLayout.LayoutParams(-1, -1))
+            val icon = NavIcon(this, kind)
+            pill.addView(icon, android.widget.FrameLayout.LayoutParams(dpi(28), dpi(28), Gravity.CENTER))
+            cell.addView(pill, LinearLayout.LayoutParams(dpi(64), dpi(36)))
+            val label = TextView(this).apply {
+                text = name
+                gravity = Gravity.CENTER
+                textSize = 12.5f
+                maxLines = 1
+                setPadding(0, dpi(3), 0, 0)
+            }
+            cell.addView(label, lp(-2, -2))
+            tabs.add(Tab(pill, pillBg, icon, label))
+            nav.addView(cell, LinearLayout.LayoutParams(0, -2, 1f))
         }
         root.addView(nav, lp())
         setContentView(root)
@@ -115,6 +138,10 @@ class MainActivity : Activity() {
 
     private fun handleIntent(i: Intent?) {
         if (i?.getBooleanExtra("ask_install_permission", false) == true) askInstallPermission()
+        i?.getStringExtra("instrument")?.let { id ->
+            prefs.instrumentId = id
+            if (current == 0) screens[0].onShow() else select(0)
+        }
         i?.getIntExtra("tab", -1)?.takeIf { it >= 0 }?.let { select(it) }
         if (i?.hasExtra("demo_cents") == true) {
             select(0)
@@ -143,11 +170,42 @@ class MainActivity : Activity() {
 
     private fun select(i: Int) {
         if (::screens.isInitialized.not()) return
-        if (container.childCount > 0) screens[current].onHide()
+        val newView = screens[i].view
+        if (container.childCount > 0 && i == current && newView.parent === container && newView.alpha == 1f) return
+        if (container.childCount > 0 && i != current) screens[current].onHide()
+        // Fade the old screen out while the new one slides up and fades in.
+        val old = screens[current].view
+        if (i != current && old.parent === container) {
+            old.animate().cancel()
+            old.animate().alpha(0f).translationY(-dpi(8).toFloat()).setDuration(140)
+                .withEndAction { if (old !== screens[current].view) container.removeView(old) }.start()
+        }
         current = i
-        container.removeAllViews()
-        container.addView(screens[i].view, FrameLayout.LayoutParams(-1, -1))
-        tabs.forEachIndexed { k, t -> t.setTextColor(if (k == i) Theme.ACCENT else Theme.MUTED) }
+        newView.animate().cancel()
+        (newView.parent as? android.view.ViewGroup)?.removeView(newView)
+        newView.alpha = 0f
+        newView.translationY = dpi(18).toFloat()
+        container.addView(newView, FrameLayout.LayoutParams(-1, -1))
+        newView.animate().alpha(1f).translationY(0f).setDuration(260)
+            .setInterpolator(android.view.animation.DecelerateInterpolator(1.8f)).start()
+
+        tabs.forEachIndexed { k, t ->
+            val on = k == i
+            val from = t.icon.color
+            val to = if (on) Theme.ACCENT else Theme.MUTED
+            if (from != to) android.animation.ValueAnimator.ofArgb(from, to).apply {
+                duration = 220
+                addUpdateListener { t.icon.color = it.animatedValue as Int }
+            }.start()
+            t.label.setTextColor(if (on) Theme.TEXT else Theme.MUTED)
+            t.label.typeface = if (on) android.graphics.Typeface.DEFAULT_BOLD else android.graphics.Typeface.DEFAULT
+            val pillTarget = if (on) 1f else 0f
+            t.pillBg.animate().cancel()
+            if (on) { t.pillBg.scaleX = 0.5f }
+            t.pillBg.animate().alpha(pillTarget).scaleX(if (on) 1f else 0.7f).setDuration(260)
+                .setInterpolator(android.view.animation.OvershootInterpolator(1.2f)).start()
+            t.icon.animate().scaleX(if (on) 1.1f else 1f).scaleY(if (on) 1.1f else 1f).setDuration(220).start()
+        }
         screens[i].onShow()
     }
 

@@ -67,11 +67,11 @@ class ChordDetectScreen(
             silentFrames++
             for (i in 0 until 12) smooth[i] *= 0.8
             chromaView.values = smooth
-            if (silentFrames > 25) chordTitle.alpha = 0.5f
+            if (silentFrames == 25) chordTitle.animate().alpha(0.5f).setDuration(400).start()
             return
         }
+        if (silentFrames >= 25) chordTitle.animate().alpha(1f).setDuration(200).start()
         silentFrames = 0
-        chordTitle.alpha = 1f
         val mx = chroma.maxOrNull() ?: 1.0
         for (i in 0 until 12) smooth[i] = smooth[i] * 0.55 + (chroma[i] / mx) * 0.45
         chromaView.values = smooth
@@ -84,24 +84,43 @@ class ChordDetectScreen(
         if (name == pending) pendingCount++ else { pending = name; pendingCount = 1 }
         if (pendingCount >= 3 && current?.name != name) {
             current = best
-            chordName.text = name
-            chordTitle.text = best.quality.title
-            showBtn.visibility = View.VISIBLE
+            swapChord(name, best.quality.title)
+            if (showBtn.visibility != View.VISIBLE) {
+                showBtn.alpha = 0f; showBtn.translationY = dpOf(12f)
+                showBtn.visibility = View.VISIBLE
+                showBtn.animate().alpha(1f).translationY(0f).setDuration(300).start()
+            }
             val others = matches.drop(1).map { it.name }.distinct().take(3)
             alts.text = "Можливо також: " + others.joinToString(", ")
             if (history.lastOrNull() != name) {
                 history.add(name)
                 if (history.size > 24) history.removeAt(0)
                 historyRow.removeAllViews()
-                history.asReversed().forEach { h ->
+                history.asReversed().forEachIndexed { hi, h ->
                     historyRow.addView(ctx.pill(h) { _ ->
                         val m = ChordMatcher.match(smooth).firstOrNull()
                         val parts = parse(h)
                         if (parts != null) openInLibrary(parts.first, parts.second) else if (m != null) openInLibrary(m.root, m.quality.suffix)
+                    }.apply {
+                        if (hi == 0) { alpha = 0f; scaleX = 0.6f; scaleY = 0.6f; animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(260)
+                            .setInterpolator(android.view.animation.OvershootInterpolator(1.6f)).start() }
                     }, lp(-2, -2).margins(r = ctx.dpi(6)))
                 }
             }
         }
+    }
+
+    private fun dpOf(v: Float) = ctx.dp(v)
+
+    /** The old chord name slides out, the new one pops in. */
+    private fun swapChord(name: String, title: String) {
+        chordName.animate().cancel()
+        chordName.animate().alpha(0f).scaleX(0.85f).scaleY(0.85f).setDuration(110).withEndAction {
+            chordName.text = name
+            chordTitle.text = title
+            chordName.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(260)
+                .setInterpolator(android.view.animation.OvershootInterpolator(1.4f)).start()
+        }.start()
     }
 
     /** "F#m7/A" -> (6, "m7") */
@@ -120,6 +139,8 @@ class ChordDetectScreen(
 /** 12 bars showing how loud each pitch class is. */
 class ChromaView(ctx: Context) : View(ctx) {
     var values: DoubleArray = DoubleArray(12); set(v) { field = v.clone(); invalidate() }
+    private val shown = FloatArray(12)
+    private var last = 0L
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER; color = Theme.MUTED }
 
@@ -129,10 +150,23 @@ class ChromaView(ctx: Context) : View(ctx) {
         tp.textSize = context.dp(11f)
         val labelH = context.dp(16f)
         val mx = (values.maxOrNull() ?: 1.0).coerceAtLeast(0.2)
+        val now = System.nanoTime()
+        val dt = if (last == 0L) 0.016f else ((now - last) / 1e9f).coerceIn(0f, 0.05f)
+        last = now
+        var moving = false
         for (i in 0 until 12) {
-            val v = (values[i] / mx).toFloat().coerceIn(0f, 1f)
+            val target = (values[i] / mx).toFloat().coerceIn(0f, 1f)
+            shown[i] += (target - shown[i]) * (1f - kotlin.math.exp(-12f * dt))
+            if (kotlin.math.abs(target - shown[i]) > 0.003f) moving = true
+        }
+        if (moving) postInvalidateOnAnimation() else last = 0L
+        for (i in 0 until 12) {
+            val v = shown[i]
             val bh = (h - labelH) * v
-            p.color = if (v > 0.5f) Theme.ACCENT else if (v > 0.3f) Theme.WARN else Theme.SURFACE2
+            p.color = when {
+                v > 0.5f -> Headstock.blend(Theme.WARN, Theme.ACCENT, ((v - 0.5f) / 0.15f).coerceIn(0f, 1f))
+                else -> Headstock.blend(Theme.SURFACE2, Theme.WARN, ((v - 0.25f) / 0.2f).coerceIn(0f, 1f))
+            }
             c.drawRoundRect(i * bw + bw * 0.15f, h - labelH - bh, (i + 1) * bw - bw * 0.15f, h - labelH,
                 context.dp(4f), context.dp(4f), p)
             c.drawText(Notes.pcName(i), i * bw + bw / 2, h - context.dp(3f), tp)

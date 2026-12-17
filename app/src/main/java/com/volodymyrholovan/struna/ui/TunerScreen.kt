@@ -36,7 +36,11 @@ class TunerScreen(private val ctx: Context, private val prefs: Prefs, private va
     private var auto = true
 
     private val detector = PitchDetector(com.volodymyrholovan.struna.audio.AudioEngine.SAMPLE_RATE, 4096)
-    private val frame4k = FloatArray(4096)
+    /** Longer window for very low strings (5/6-string bass). */
+    private val detectorLow = PitchDetector(com.volodymyrholovan.struna.audio.AudioEngine.SAMPLE_RATE, 8192)
+    /** Running estimate of the background noise level (RMS), so quiet playing still registers. */
+    private var noiseRms = 0.0003
+    private var misses = 0
     private val history = ArrayDeque<Double>()
     private var inTuneSince = 0L
     private var candidate = -1
@@ -113,21 +117,37 @@ class TunerScreen(private val ctx: Context, private val prefs: Prefs, private va
 
     /** Called on the audio thread. */
     private fun onFrame(frame: FloatArray) {
-        System.arraycopy(frame, frame.size - 4096, frame4k, 0, 4096)
         val lowest = tuning.notes.minOrNull()
-        detector.minFreq = if (lowest != null) (Notes.freq(lowest) * 0.7).coerceAtLeast(25.0) else 25.0
-        val r = detector.detect(frame4k)
-        mic.post {
-            if (r == null || r.rms < 0.004 || r.clarity < 0.75) {
-                history.clear()
-                tuner.setReading(null, 0.0, -1)
-                return@post
-            }
-            history.addLast(r.freq)
-            while (history.size > 5) history.removeFirst()
-            val f = history.sorted()[history.size / 2]
-            handlePitch(f)
+        val lowF = if (lowest != null) Notes.freq(lowest) else 27.0
+        // Longer window for low strings: more periods per frame = steadier, more exact reading.
+        val det = if (lowF < 110) detectorLow else detector
+        det.minFreq = (lowF * 0.6).coerceAtLeast(20.0)
+        det.maxFreq = if (tuning.notes.isEmpty()) 2000.0 else (Notes.freq(tuning.notes.max()) * 1.6).coerceAtMost(2000.0)
+        val r = det.detect(frame)
+        mic.post { onResult(r) }
+    }
+
+    private fun onResult(r: PitchDetector.Result?) {
+        val gate = maxOf(noiseRms * 1.8, 0.00012)
+        val pitched = r != null && r.rms > gate &&
+            (r.clarity >= 0.80 || (r.clarity >= 0.62 && r.rms > noiseRms * 4))
+        if (!pitched) {
+            // Learn the background level from frames without a clear pitch.
+            if (r != null) noiseRms = (noiseRms * 0.92 + r.rms * 0.08).coerceIn(0.00005, 0.02)
+            else noiseRms *= 0.98
+            if (++misses > 2) history.clear()
+            return
         }
+        misses = 0
+        val fr = r!!.freq
+        // A new note (or another string): start a fresh median so the needle reacts at once.
+        if (history.isNotEmpty()) {
+            val med = history.sorted()[history.size / 2]
+            if (abs(1200 * Math.log(fr / med) / Math.log(2.0)) > 80) history.clear()
+        }
+        history.addLast(fr)
+        while (history.size > 5) history.removeFirst()
+        handlePitch(history.sorted()[history.size / 2])
     }
 
     private fun handlePitch(f: Double) {
@@ -136,11 +156,16 @@ class TunerScreen(private val ctx: Context, private val prefs: Prefs, private va
             tuner.setReading(Notes.cents(f, m), f, m)
             return
         }
+        val midi = Notes.midiOf(f)
         if (auto) {
-            val midi = Notes.midiOf(f)
-            val best = tuning.notes.indices.minByOrNull { abs(tuning.notes[it] - midi) } ?: return
-            val dist = abs(tuning.notes[best] - midi)
-            if (dist > 2.5) { tuner.setReading(Notes.cents(f, Notes.nearestMidi(f)).coerceIn(-50.0, 50.0), f, Notes.nearestMidi(f)); return }
+            // Nearest string, also trying one octave up/down (phone mics often miss the
+            // fundamental of low strings), with a small penalty for the octave jump.
+            var best = -1; var bestCost = Double.MAX_VALUE
+            for (i in tuning.notes.indices) for (shift in intArrayOf(0, -12, 12)) {
+                val cost = abs(tuning.notes[i] - (midi + shift)) + if (shift == 0) 0.0 else 0.8
+                if (cost < bestCost) { bestCost = cost; best = i }
+            }
+            if (best < 0 || bestCost > 3.5) return
             // Hysteresis: change string only after a few consistent frames.
             if (best != tuner.selected) {
                 if (best == candidate) candidateCount++ else { candidate = best; candidateCount = 1 }
@@ -150,8 +175,9 @@ class TunerScreen(private val ctx: Context, private val prefs: Prefs, private va
         val idx = tuner.selected.takeIf { it in tuning.notes.indices } ?: return
         val target = tuning.notes[idx]
         var cents = Notes.cents(f, target)
-        // Octave errors: fold into range if the reading sits one octave off.
-        if (cents > 600) cents -= 1200 else if (cents < -600) cents += 1200
+        // Octave errors: fold into range if the reading sits an octave off.
+        while (cents > 600) cents -= 1200
+        while (cents < -600) cents += 1200
         tuner.setReading(cents, f, target)
         val now = System.currentTimeMillis()
         if (abs(cents) <= prefs.tolerance) {

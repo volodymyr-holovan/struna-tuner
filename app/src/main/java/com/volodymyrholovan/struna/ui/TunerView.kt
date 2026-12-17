@@ -2,7 +2,6 @@ package com.volodymyrholovan.struna.ui
 
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
@@ -11,24 +10,35 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
 import com.volodymyrholovan.struna.music.Notes
+import com.volodymyrholovan.struna.ui.Headstock.Companion.blend
+import com.volodymyrholovan.struna.ui.Headstock.Companion.withAlpha
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.hypot
-import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 
 /**
- * Draws the cents gauge and a headstock with tuning pegs. The active peg gets an animated
- * arrow showing which way to turn it (end-on view of the peg button).
+ * Cents gauge plus headstock. Every visual change is animated: the needle glides, colours
+ * blend, texts cross-fade, the turning arrow and string highlight fade in and out, and a
+ * tuned string gets a ripple and a check mark that pops in.
  */
 class TunerView(context: Context) : View(context) {
     // ---- state set by the screen ----
-    var notes: List<Int> = emptyList(); set(v) { field = v; tuned = BooleanArray(v.size); requestLayout(); invalidate() }
+    var notes: List<Int> = emptyList()
+        set(v) {
+            field = v
+            tuned = BooleanArray(v.size)
+            selAmt = FloatArray(v.size)
+            tunedAmt = FloatArray(v.size)
+            pulse = FloatArray(v.size) { -1f }
+            requestLayout(); invalidate()
+        }
     var leftPegs = 3
     var chromatic = false
     var selected = -1; set(v) { field = v; invalidate() }
-    var autoMode = true
+    var autoMode = true; set(v) { field = v; invalidate() }
     var tuned = BooleanArray(0)
     var tolerance = 3.0
     var invertPegs = false
@@ -36,16 +46,35 @@ class TunerView(context: Context) : View(context) {
     var onPegTap: ((Int) -> Unit)? = null
     var onPegLongPress: ((Int) -> Unit)? = null
 
-    private var targetCents: Double? = null
-    private var shownCents = 0.0
+    // ---- reading ----
+    private var targetCents = 0.0
+    private var rawCents = 0.0
     private var freq = 0.0
     private var heardMidi = -1
     private var lastSignal = 0L
+
+    // ---- animation state ----
+    private var lastFrame = 0L
+    private var needle = 0.0
+    private var liveAmt = 0f
+    private var inTuneAmt = 0f
+    private var arrowAmt = 0f
     private var arrowPhase = 0f
+    private var arrowCcw = true
+    private var selAmt = FloatArray(0)
+    private var tunedAmt = FloatArray(0)
+    private var pulse = FloatArray(0)
+    private val noteFade = TextFade()
+    private val instrFade = TextFade()
+    private val hintFade = TextFade()
+
+    /** Keeps showing the last reading for this long after the sound stops. */
+    private val holdMs = 900L
 
     fun setReading(cents: Double?, frequency: Double, midi: Int) {
         if (cents != null) {
             targetCents = cents.coerceIn(-50.0, 50.0)
+            rawCents = cents
             freq = frequency
             heardMidi = midi
             lastSignal = System.currentTimeMillis()
@@ -53,70 +82,124 @@ class TunerView(context: Context) : View(context) {
         invalidate()
     }
 
-    fun clearReading() { targetCents = null; invalidate() }
+    fun clearReading() { lastSignal = 0; invalidate() }
 
-    // ---- paints ----
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER; color = Theme.TEXT }
     private val path = Path()
     private val rect = RectF()
-
-    private data class Peg(val i: Int, val x: Float, val y: Float, val r: Float, val left: Boolean, val postX: Float, val postY: Float)
-    private var pegs: List<Peg> = emptyList()
-    private var nutY = 0f
-    private var nutL = 0f
-    private var nutR = 0f
+    private val headstock = Headstock(context)
+    private val pegs: List<Headstock.Peg> get() = headstock.pegs
 
     private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent) = true
-        override fun onSingleTapUp(e: MotionEvent): Boolean {
-            hit(e)?.let { onPegTap?.invoke(it) }; return true
-        }
+        override fun onSingleTapUp(e: MotionEvent): Boolean { hit(e)?.let { onPegTap?.invoke(it) }; return true }
         override fun onLongPress(e: MotionEvent) { hit(e)?.let { onPegLongPress?.invoke(it) } }
     })
 
-    private fun hit(e: MotionEvent): Int? =
-        pegs.minByOrNull { hypot(it.x - e.x, it.y - e.y) }?.takeIf { hypot(it.x - e.x, it.y - e.y) < it.r * 1.6f }?.i
+    private fun hit(e: MotionEvent): Int? {
+        val slop = context.dp(10f)
+        return pegs.firstOrNull { pg ->
+            hypot(pg.badgeX - e.x, pg.badgeY - e.y) < pg.r + slop ||
+                (e.x in pg.button.left - slop..pg.button.right + slop && e.y in pg.button.top - slop..pg.button.bottom + slop)
+        }?.i
+    }
 
     override fun onTouchEvent(event: MotionEvent): Boolean = gestures.onTouchEvent(event)
 
-    private fun signalLive() = targetCents != null && System.currentTimeMillis() - lastSignal < 1500
+    // ------------------------------------------------------------------ animation
 
-    override fun onDraw(c: Canvas) {
-        val w = width.toFloat(); val h = height.toFloat()
-        val live = signalLive()
-        val tc = targetCents
-        if (live && tc != null) shownCents += (tc - shownCents) * 0.22 else shownCents *= 0.9
-        val meterH = if (chromatic || notes.isEmpty()) h * 0.9f else h * 0.44f
-        drawMeter(c, w, meterH, live)
-        if (!chromatic && notes.isNotEmpty()) drawHeadstock(c, w, meterH, h, live)
-        arrowPhase += 4f
-        if (abs((tc ?: 0.0) - shownCents) > 0.05 || live) postInvalidateOnAnimation()
-    }
+    /** Frame-rate independent approach of [cur] towards [target] (rate = 1/seconds). */
+    private fun approach(cur: Float, target: Float, rate: Float, dt: Float): Float =
+        cur + (target - cur) * (1f - exp(-rate * dt))
 
-    private fun colorFor(cents: Double): Int {
+    private fun stateColor(cents: Double): Int {
         val a = abs(cents)
+        val tol = tolerance
         return when {
-            a <= tolerance -> Theme.ACCENT
-            a <= 15 -> Theme.WARN
+            a <= tol -> Theme.ACCENT
+            a < tol + 6 -> blend(Theme.ACCENT, Theme.WARN, ((a - tol) / 6).toFloat())
+            a < 15 -> Theme.WARN
+            a < 26 -> blend(Theme.WARN, Theme.BAD, ((a - 15) / 11).toFloat())
             else -> Theme.BAD
         }
     }
 
-    private fun drawMeter(c: Canvas, w: Float, mh: Float, live: Boolean) {
+    private fun isLive() = System.currentTimeMillis() - lastSignal < holdMs
+
+    private fun step(): Boolean {
+        val now = System.nanoTime()
+        val dt = if (lastFrame == 0L) 0.016f else ((now - lastFrame) / 1e9f).coerceIn(0f, 0.05f)
+        lastFrame = now
+        val live = isLive()
+
+        // Needle: follows the reading while live, drifts home once the sound is gone.
+        val goal = if (live) targetCents else 0.0
+        val rate = if (live) 14.0 else 3.0
+        needle += (goal - needle) * (1 - exp(-rate * dt))
+
+        liveAmt = approach(liveAmt, if (live) 1f else 0f, if (live) 10f else 4f, dt)
+        val inTune = live && abs(needle) <= tolerance
+        inTuneAmt = approach(inTuneAmt, if (inTune) 1f else 0f, 8f, dt)
+        val wantArrow = live && !inTune && selected in notes.indices && !chromatic
+        arrowAmt = approach(arrowAmt, if (wantArrow) 1f else 0f, 7f, dt)
+        arrowPhase += dt * 200f
+
+        var busy = false
+        for (i in selAmt.indices) {
+            val selTarget = if (i == selected) 1f else 0f
+            selAmt[i] = approach(selAmt[i], selTarget, 10f, dt)
+            if (abs(selAmt[i] - selTarget) > 0.004f) busy = true
+            val t = i < tuned.size && tuned[i]
+            if (t && tunedAmt[i] == 0f) pulse[i] = 0f
+            tunedAmt[i] = if (t) (tunedAmt[i] + dt / 0.45f).coerceAtMost(1f)
+            else approach(tunedAmt[i], 0f, 8f, dt).let { if (it < 0.004f) 0f else it }
+            if (t && tunedAmt[i] < 1f || !t && tunedAmt[i] > 0f) busy = true
+            if (pulse[i] >= 0f) { busy = true; pulse[i] += dt / 0.8f; if (pulse[i] > 1f) pulse[i] = -1f }
+        }
+        noteFade.step(dt); instrFade.step(dt); hintFade.step(dt)
+
+        return busy || live ||
+            abs(goal - needle) > 0.05 ||
+            abs(liveAmt - (if (live) 1f else 0f)) > 0.004f ||
+            abs(inTuneAmt - (if (inTune) 1f else 0f)) > 0.004f ||
+            arrowAmt > 0.004f ||
+            noteFade.busy || instrFade.busy || hintFade.busy
+    }
+
+    override fun onDraw(c: Canvas) {
+        val animating = step()
+        val w = width.toFloat(); val h = height.toFloat()
+        val meterH = if (chromatic || notes.isEmpty()) h * 0.9f else h * 0.44f
+        val textBottom = drawMeter(c, w, meterH)
+        if (!chromatic && notes.isNotEmpty()) drawHeadstock(c, textBottom + context.dp(34f))
+        if (animating) postInvalidateOnAnimation() else lastFrame = 0L
+    }
+
+    // ------------------------------------------------------------------ gauge
+
+    private fun drawMeter(c: Canvas, w: Float, mh: Float): Float {
         val cx = w / 2
         val radius = min(w * 0.42f, mh * 0.78f)
         val cy = mh * 0.12f + radius
         rect.set(cx - radius, cy - radius, cx + radius, cy + radius)
-        // Arc background and the green zone.
+        val live = liveAmt
+        val col = blend(Theme.MUTED, stateColor(needle), live)
+
         p.style = Paint.Style.STROKE
         p.strokeCap = Paint.Cap.ROUND
         p.strokeWidth = context.dp(10f)
         p.color = Theme.SURFACE2
         c.drawArc(rect, 210f, 120f, false, p)
         val zone = (tolerance / 50.0 * 60.0).toFloat()
-        p.color = 0x552ED47A
+        // The green zone brightens as the string comes into tune.
+        p.color = withAlpha(Theme.ACCENT, 0.33f + 0.67f * inTuneAmt)
         c.drawArc(rect, 270f - zone, zone * 2, false, p)
+        if (inTuneAmt > 0.01f) {
+            p.strokeWidth = context.dp(22f)
+            p.color = withAlpha(Theme.ACCENT, 0.18f * inTuneAmt)
+            c.drawArc(rect, 270f - zone - 2f, zone * 2 + 4f, false, p)
+        }
         // Ticks
         p.strokeCap = Paint.Cap.BUTT
         for (k in -50..50 step 5) {
@@ -135,208 +218,170 @@ class TunerView(context: Context) : View(context) {
             val r = radius - context.dp(40f)
             c.drawText(s, cx + (r * cos(ang)).toFloat(), cy + (r * sin(ang)).toFloat() + context.dp(4f), tp)
         }
-        // Needle
-        val col = if (live) colorFor(shownCents) else Theme.MUTED
-        val ang = Math.toRadians(270.0 + shownCents * 1.2)
-        p.color = col
-        p.strokeWidth = context.dp(4f)
-        p.strokeCap = Paint.Cap.ROUND
+        // Needle with a soft glow.
+        val ang = Math.toRadians(270.0 + needle * 1.2)
         val nr = radius - context.dp(6f)
         val nr0 = radius * 0.56f
-        c.drawLine(cx + (nr0 * cos(ang)).toFloat(), cy + (nr0 * sin(ang)).toFloat(),
-            cx + (nr * cos(ang)).toFloat(), cy + (nr * sin(ang)).toFloat(), p)
+        val x0 = cx + (nr0 * cos(ang)).toFloat(); val y0 = cy + (nr0 * sin(ang)).toFloat()
+        val x1 = cx + (nr * cos(ang)).toFloat(); val y1 = cy + (nr * sin(ang)).toFloat()
+        p.strokeCap = Paint.Cap.ROUND
+        p.color = withAlpha(col, 0.25f * live)
+        p.strokeWidth = context.dp(12f)
+        c.drawLine(x0, y0, x1, y1, p)
+        p.color = col
+        p.strokeWidth = context.dp(4f)
+        c.drawLine(x0, y0, x1, y1, p)
         p.style = Paint.Style.FILL
-        c.drawCircle(cx + (nr * cos(ang)).toFloat(), cy + (nr * sin(ang)).toFloat(), context.dp(7f), p)
+        c.drawCircle(x1, y1, context.dp(7f), p)
 
-        // Note name and readouts inside the arc.
+        // Big note in the middle.
         val noteMidi = when {
-            !live -> -1
             chromatic || notes.isEmpty() -> heardMidi
             selected in notes.indices -> notes[selected]
             else -> heardMidi
         }
-        tp.color = if (live) col else Theme.MUTED
+        noteFade.set(if (noteMidi >= 0) Notes.name(noteMidi) else "—")
+        val big = min(radius * 0.42f, context.dp(72f))
+        val noteY = cy - radius * 0.12f
         tp.typeface = Typeface.DEFAULT_BOLD
-        tp.textSize = min(radius * 0.42f, context.dp(72f))
-        val noteText = if (noteMidi >= 0) Notes.name(noteMidi) else if (selected in notes.indices) Notes.name(notes[selected]) else "—"
-        c.drawText(noteText, cx, cy - radius * 0.12f, tp)
+        // In tune: the note glows softly instead of a hard highlight.
+        if (inTuneAmt > 0.01f) tp.setShadowLayer(context.dp(18f) * inTuneAmt, 0f, 0f, withAlpha(Theme.ACCENT, 0.9f * inTuneAmt))
+        noteFade.draw { text, a, enter ->
+            tp.textSize = big * (0.85f + 0.15f * enter) * (1f + 0.06f * inTuneAmt)
+            tp.color = withAlpha(col, a)
+            c.drawText(text, cx, noteY, tp)
+        }
+        tp.clearShadowLayer()
+        // Octave label and readout fade with the signal.
         tp.typeface = Typeface.DEFAULT
-        tp.textSize = context.dp(14f)
-        tp.color = Theme.MUTED
-        val sub = if (live) String.format("%+.0f центів · %.1f Гц", shownCents, freq) else "Зіграй струну"
-        c.drawText(sub, cx, cy + context.dp(14f), tp)
-        if (noteMidi >= 0 && live) {
+        if (noteMidi >= 0 && live > 0.01f) {
             tp.textSize = context.dp(12f)
-            c.drawText(Notes.nameWithOctave(noteMidi), cx, cy - radius * 0.12f - min(radius * 0.42f, context.dp(72f)) - context.dp(4f), tp)
+            tp.color = withAlpha(Theme.MUTED, live)
+            c.drawText(Notes.nameWithOctave(noteMidi), cx, noteY - big - context.dp(4f), tp)
         }
-        // Instruction line below the gauge
-        tp.textSize = context.dp(19f)
-        tp.typeface = Typeface.DEFAULT_BOLD
-        val instr: String
-        if (!live) {
-            instr = if (autoMode) "Авто: тюнер сам визначить струну" else "Ручний режим: обрана струна"
-            tp.color = Theme.MUTED
-            tp.typeface = Typeface.DEFAULT
-            tp.textSize = context.dp(15f)
-        } else if (abs(shownCents) <= tolerance) {
-            instr = "✓ Ідеально налаштовано"
-            tp.color = Theme.ACCENT
-        } else if (chromatic || notes.isEmpty()) {
-            instr = if (shownCents < 0) "↑ Звук занизький" else "↓ Звук зависокий"
-            tp.color = col
-        } else {
-            val tighten = shownCents < 0
-            instr = if (tighten) "↑ Підтягни струну (занизько)" else "↓ Послаб струну (зависоко)"
-            tp.color = col
+        tp.textSize = context.dp(14f)
+        tp.color = withAlpha(Theme.MUTED, live)
+        val shown = if (abs(rawCents) > 50) rawCents else needle
+        c.drawText(String.format("%+.0f центів · %.1f Гц", shown, freq), cx, cy + context.dp(14f), tp)
+        tp.color = withAlpha(Theme.MUTED, 1f - live)
+        c.drawText("Зіграй струну — можна тихо", cx, cy + context.dp(14f), tp)
+
+        // Instruction line.
+        val liveNow = isLive()
+        val inTuneNow = liveNow && abs(needle) <= tolerance
+        val instr = when {
+            !liveNow -> if (autoMode || chromatic || notes.isEmpty()) "Авто: тюнер сам визначить струну" else "Ручний режим: обрана струна"
+            inTuneNow -> "✓ Ідеально налаштовано"
+            chromatic || notes.isEmpty() -> if (needle < 0) "↑ Звук занизький" else "↓ Звук зависокий"
+            needle < 0 -> "↑ Підтягни струну (занизько)"
+            else -> "↓ Послаб струну (зависоко)"
         }
-        c.drawText(instr, cx, cy + context.dp(48f), tp)
-        if (live && !chromatic && notes.isNotEmpty() && abs(shownCents) > tolerance && selected in notes.indices) {
-            val peg = pegs.firstOrNull { it.i == selected }
-            if (peg != null) {
-                val ccw = turnCcw(peg, shownCents < 0)
-                tp.textSize = context.dp(14f)
-                tp.typeface = Typeface.DEFAULT
-                tp.color = Theme.TEXT
-                c.drawText(if (ccw) "Крути кілок ⟲ проти годинникової стрілки" else "Крути кілок ⟳ за годинниковою стрілкою",
-                    cx, cy + context.dp(72f), tp)
+        instrFade.set(instr)
+        instrFade.draw { text, a, _ ->
+            val idle = text.startsWith("Авто") || text.startsWith("Ручний")
+            val tc = when {
+                idle -> Theme.MUTED
+                text.startsWith("✓") -> Theme.ACCENT
+                else -> stateColor(needle)
+            }
+            tp.typeface = if (idle) Typeface.DEFAULT else Typeface.DEFAULT_BOLD
+            tp.textSize = context.dp(if (idle) 15f else 19f)
+            tp.color = withAlpha(tc, a)
+            c.drawText(text, cx, cy + context.dp(48f), tp)
+        }
+        // How to turn the peg.
+        var hint = ""
+        if (liveNow && !inTuneNow && !chromatic && notes.isNotEmpty()) {
+            pegs.firstOrNull { it.i == selected }?.let { peg ->
+                arrowCcw = turnCcw(peg, needle < 0)
+                hint = if (arrowCcw) "Крути кілок ⟲ проти годинникової стрілки" else "Крути кілок ⟳ за годинниковою стрілкою"
             }
         }
+        hintFade.set(hint)
+        tp.typeface = Typeface.DEFAULT
+        hintFade.draw { text, a, _ ->
+            tp.textSize = context.dp(14f)
+            tp.color = withAlpha(Theme.TEXT, a)
+            c.drawText(text, cx, cy + context.dp(72f), tp)
+        }
+        return cy + context.dp(76f)
     }
 
     /** End-on view of the peg button: left-side pegs tighten counter-clockwise, right side clockwise. */
-    private fun turnCcw(peg: Peg, tighten: Boolean): Boolean {
+    private fun turnCcw(peg: Headstock.Peg, tighten: Boolean): Boolean {
         var ccw = if (peg.left) tighten else !tighten
         if (invertPegs) ccw = !ccw
         return ccw
     }
 
-    private fun drawHeadstock(c: Canvas, w: Float, top0: Float, h: Float, live: Boolean) {
-        val n = notes.size
-        val left = leftPegs.coerceIn(0, n)
-        val right = n - left
-        val top = top0 + context.dp(96f)
-        val bottom = h - context.dp(8f)
-        val perSide = max(left, right).coerceAtLeast(1)
-        val inline = right == 0
-        val areaH = bottom - top
-        val spacing = areaH / (perSide + 0.6f)
-        val r = min(spacing * 0.40f, context.dp(27f))
-        val headW = if (inline) min(w * 0.36f, context.dp(150f)) else min(w * 0.40f, context.dp(170f))
-        val cx = if (inline) w * 0.58f else w / 2
-        val hl = cx - headW / 2; val hr = cx + headW / 2
-        val nutW = headW * 0.62f
-        nutY = bottom; nutL = cx - nutW / 2; nutR = cx + nutW / 2
+    // ------------------------------------------------------------------ headstock
 
-        // Headstock shape.
-        path.reset()
-        path.moveTo(nutL, bottom)
-        path.cubicTo(hl, bottom - areaH * 0.12f, hl, bottom - areaH * 0.25f, hl, bottom - areaH * 0.35f)
-        path.lineTo(hl, top + context.dp(18f))
-        path.quadTo(hl, top - context.dp(6f), cx, top - context.dp(10f))
-        path.quadTo(hr, top - context.dp(6f), hr, top + context.dp(18f))
-        path.lineTo(hr, bottom - areaH * 0.35f)
-        path.cubicTo(hr, bottom - areaH * 0.25f, hr, bottom - areaH * 0.12f, nutR, bottom)
-        path.close()
-        p.style = Paint.Style.FILL
-        p.color = Theme.WOOD
-        c.drawPath(path, p)
-        p.style = Paint.Style.STROKE
-        p.strokeWidth = context.dp(2f)
-        p.color = Theme.WOOD_DARK
-        c.drawPath(path, p)
-        // Nut
-        p.style = Paint.Style.FILL
-        p.color = 0xFFE8E0CC.toInt()
-        c.drawRect(nutL, bottom - context.dp(5f), nutR, bottom, p)
-
-        // Peg positions.
-        val list = ArrayList<Peg>(n)
-        for (i in 0 until n) {
-            val onLeft = i < left
-            val slot = if (onLeft) i else (n - 1 - i) // 0 = nearest the nut
-            val y = bottom - spacing * (slot + 0.9f)
-            val postX = if (onLeft) hl + headW * 0.2f else hr - headW * 0.2f
-            val pegX = if (onLeft) hl - r - context.dp(16f) else hr + r + context.dp(16f)
-            var px = pegX; var ppx = postX; var side = onLeft
-            if (leftHanded) { px = w - pegX; ppx = w - postX; side = !onLeft }
-            list.add(Peg(i, px, y, r, side, ppx, y))
-        }
-        if (leftHanded) { val t = w - nutL; nutL = w - nutR; nutR = t }
-        pegs = list
-
-        // Strings from nut to posts.
-        for (pg in list) {
-            val nx = nutL + (nutR - nutL) * ((pg.i + 0.5f) / n).let { if (leftHanded) 1 - it else it }
-            p.color = if (pg.i == selected) Theme.ACCENT else 0xFFCFD6DC.toInt()
-            p.strokeWidth = context.dp(if (pg.i == selected) 2.6f else 1.4f) * (1.4f - 0.6f * pg.i / max(1, n - 1))
-            c.drawLine(nx, bottom, pg.postX, pg.postY, p)
-        }
-        // Posts, shafts and peg buttons.
-        tp.typeface = Typeface.DEFAULT_BOLD
-        for (pg in list) {
-            p.style = Paint.Style.FILL
-            p.color = 0xFFB8BEC4.toInt()
-            val shaftEnd = if (pg.left) pg.x + pg.r else pg.x - pg.r
-            p.strokeWidth = context.dp(5f)
-            c.drawLine(shaftEnd, pg.y, pg.postX, pg.postY, p)
-            c.drawCircle(pg.postX, pg.postY, context.dp(5f), p)
-
-            val isSel = pg.i == selected
-            val done = pg.i < tuned.size && tuned[pg.i]
-            p.color = when {
-                isSel && live && abs(shownCents) <= tolerance -> Theme.ACCENT
-                isSel -> Theme.TEXT
-                else -> Theme.SURFACE2
-            }
-            c.drawCircle(pg.x, pg.y, pg.r, p)
-            if (done) {
-                p.style = Paint.Style.STROKE
-                p.strokeWidth = context.dp(3f)
-                p.color = Theme.ACCENT
-                c.drawCircle(pg.x, pg.y, pg.r - context.dp(1.5f), p)
-                p.style = Paint.Style.FILL
-            }
-            tp.textSize = pg.r * 0.78f
-            tp.color = if (isSel) Color.BLACK else Theme.TEXT
-            c.drawText(Notes.name(notes[pg.i]), pg.x, pg.y + tp.textSize * 0.36f, tp)
-            if (done && !isSel) {
-                tp.textSize = pg.r * 0.55f
-                tp.color = Theme.ACCENT
-                c.drawText("✓", pg.x + (if (pg.left) -1 else 1) * (pg.r + context.dp(10f)), pg.y + tp.textSize * 0.35f, tp)
-            }
-            // Turning arrow
-            if (isSel && live && abs(shownCents) > tolerance) drawTurnArrow(c, pg, turnCcw(pg, shownCents < 0), colorFor(shownCents))
+    private fun drawHeadstock(c: Canvas, top: Float) {
+        headstock.layout(width, height, top, notes, leftPegs, leftHanded)
+        val selColor = blend(Theme.TEXT, stateColor(needle), liveAmt)
+        headstock.draw(c, notes, selAmt, tunedAmt, pulse, selColor)
+        if (arrowAmt > 0.01f) pegs.firstOrNull { it.i == selected }?.let {
+            drawTurnArrow(c, it, arrowCcw, stateColor(needle), arrowAmt)
         }
     }
 
-    private fun drawTurnArrow(c: Canvas, pg: Peg, ccw: Boolean, color: Int) {
-        val rr = pg.r + context.dp(9f)
-        rect.set(pg.x - rr, pg.y - rr, pg.x + rr, pg.y + rr)
-        val sweep = 250f
-        val phase = (arrowPhase % 360f) * (if (ccw) -1 else 1)
-        val start = phase
-        p.style = Paint.Style.STROKE
-        p.strokeWidth = context.dp(4f)
-        p.strokeCap = Paint.Cap.ROUND
-        p.color = color
+    /** Animated curved arrow around the tuner button (an oval, seen end-on). */
+    private fun drawTurnArrow(c: Canvas, pg: Headstock.Peg, ccw: Boolean, color: Int, alpha: Float) {
+        val pad = context.dp(8f) * (0.6f + 0.4f * alpha)
+        rect.set(pg.button.left - pad, pg.button.top - pad, pg.button.right + pad, pg.button.bottom + pad)
+        val a = rect.width() / 2; val b = rect.height() / 2
+        val ox = rect.centerX(); val oy = rect.centerY()
+        val sweep = 250f * (0.4f + 0.6f * alpha)
+        val start = (arrowPhase % 360f) * (if (ccw) -1 else 1)
         val s = if (ccw) -sweep else sweep
+        p.style = Paint.Style.STROKE
+        p.strokeCap = Paint.Cap.ROUND
+        p.strokeWidth = context.dp(7f)
+        p.color = withAlpha(0xFF000000.toInt(), 0.6f * alpha)
         c.drawArc(rect, start, s, false, p)
-        // Arrowhead at the end of the arc.
+        p.strokeWidth = context.dp(4f)
+        p.color = withAlpha(color, alpha)
+        c.drawArc(rect, start, s, false, p)
         val endA = Math.toRadians((start + s).toDouble())
-        val ex = pg.x + (rr * cos(endA)).toFloat()
-        val ey = pg.y + (rr * sin(endA)).toFloat()
-        // Tangent direction of travel.
-        val dir = if (ccw) -1 else 1
-        val tx = (-sin(endA) * dir).toFloat()
-        val ty = (cos(endA) * dir).toFloat()
+        val ex = ox + (a * cos(endA)).toFloat()
+        val ey = oy + (b * sin(endA)).toFloat()
+        val dir = if (ccw) -1f else 1f
+        var tx = (-a * sin(endA)).toFloat() * dir
+        var ty = (b * cos(endA)).toFloat() * dir
+        val len = hypot(tx, ty).coerceAtLeast(0.001f)
+        tx /= len; ty /= len
         val nx = -ty; val ny = tx
-        val L = context.dp(11f)
+        val l = context.dp(12f)
         path.reset()
-        path.moveTo(ex + tx * L, ey + ty * L)
-        path.lineTo(ex + nx * L * 0.7f, ey + ny * L * 0.7f)
-        path.lineTo(ex - nx * L * 0.7f, ey - ny * L * 0.7f)
+        path.moveTo(ex + tx * l, ey + ty * l)
+        path.lineTo(ex + nx * l * 0.75f, ey + ny * l * 0.75f)
+        path.lineTo(ex - nx * l * 0.75f, ey - ny * l * 0.75f)
         path.close()
         p.style = Paint.Style.FILL
         c.drawPath(path, p)
+    }
+}
+
+/** Cross-fades between the previous and the current text. */
+class TextFade(private val seconds: Float = 0.28f) {
+    private var cur = ""
+    private var prev = ""
+    private var t = 1f
+    val busy get() = t < 1f
+
+    fun set(text: String) {
+        if (text == cur) return
+        prev = if (t < 0.5f) prev else cur
+        cur = text
+        t = 0f
+    }
+
+    fun step(dt: Float) { if (t < 1f) t = (t + dt / seconds).coerceAtMost(1f) }
+
+    /** block(text, alpha, enterProgress) */
+    fun draw(block: (String, Float, Float) -> Unit) {
+        val e = Headstock.easeOut(t)
+        if (t < 1f && prev.isNotEmpty()) block(prev, 1f - e, 1f)
+        if (cur.isNotEmpty()) block(cur, e, e)
     }
 }

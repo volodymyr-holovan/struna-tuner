@@ -99,20 +99,40 @@ class MetronomeScreen(private val ctx: Context, private val prefs: Prefs) : Scre
 }
 
 class BeatsView(ctx: Context) : View(ctx) {
-    var count = 4; set(v) { field = v; invalidate() }
-    var active = -1; set(v) { field = v; invalidate() }
+    var count = 4; set(v) { field = v; level = FloatArray(v); invalidate() }
+    /** Each beat lights up and then glows down smoothly. */
+    var active = -1
+        set(v) {
+            field = v
+            if (v in level.indices) level[v] = 1f
+            invalidate()
+        }
+    private var level = FloatArray(4)
+    private var last = 0L
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     override fun onDraw(c: Canvas) {
+        val now = System.nanoTime()
+        val dt = if (last == 0L) 0.016f else ((now - last) / 1e9f).coerceIn(0f, 0.05f)
+        last = now
         val w = width.toFloat(); val h = height.toFloat()
-        val r = minOf(h / 2.4f, w / (count * 3f))
+        val r = minOf(h / 2.6f, w / (count * 3f))
         val gap = w / count
+        var moving = false
         for (i in 0 until count) {
-            p.color = when {
-                i == active && i == 0 -> Theme.WARN
-                i == active -> Theme.ACCENT
-                else -> Theme.SURFACE2
+            val lv = level.getOrElse(i) { 0f }
+            val base = if (i == 0) Theme.WARN else Theme.ACCENT
+            val rr = (if (i == 0) r * 1.15f else r) * (1f + 0.22f * lv)
+            if (lv > 0.01f) {
+                p.color = Headstock.withAlpha(base, 0.25f * lv)
+                c.drawCircle(gap * (i + 0.5f), h / 2, rr * 1.5f, p)
             }
-            c.drawCircle(gap * (i + 0.5f), h / 2, if (i == 0) r * 1.15f else r, p)
+            p.color = Headstock.blend(Theme.SURFACE2, base, lv)
+            c.drawCircle(gap * (i + 0.5f), h / 2, rr, p)
+            if (i in level.indices) {
+                level[i] = (level[i] - dt / 0.35f).coerceAtLeast(0f)
+                if (level[i] > 0f) moving = true
+            }
         }
+        if (moving) postInvalidateOnAnimation() else last = 0L
     }
 }
